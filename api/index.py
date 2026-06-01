@@ -21,7 +21,10 @@ CRON_SECRET = os.environ.get("CRON_SECRET", "")
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 LOCAL_TZ = ZoneInfo("Asia/Dushanbe")
 
-WORK_HOURS = [f"{h:02d}:00" for h in range(10, 21)]
+DEFAULT_START_HOUR = 10
+DEFAULT_END_HOUR = 20
+# График хранится по датам в Redis. По умолчанию: 10:00–20:00.
+# Важно: end — это время окончания рабочего дня, поэтому при end=20:00 последний слот будет 19:00.
 BOOKING_DAYS_AHEAD = 45
 ADDRESSES = [
     "📍 ул. Мирзо Турсунзода 24 (UFC MEROS)",
@@ -30,12 +33,12 @@ ADDRESSES = [
 CONTACT_PHONE = "+992 XX XXX XX XX"
 
 DEFAULT_SERVICES = {
-    "1": {"name": "Мужская стрижка", "price": 100, "photo": ""},
-    "2": {"name": "Оформление бороды", "price": 50, "photo": ""},
-    "3": {"name": "Стрижка + борода", "price": 130, "photo": ""},
-    "4": {"name": "Детская стрижка", "price": 70, "photo": ""},
-    "5": {"name": "Окантовка", "price": 20, "photo": ""},
-    "6": {"name": "Стрижка под насадку", "price": 40, "photo": ""},
+    "1": {"name": "Мужская стрижка", "price": 100, "duration": 60, "photo": ""},
+    "2": {"name": "Оформление бороды", "price": 50, "duration": 30, "photo": ""},
+    "3": {"name": "Стрижка + борода", "price": 130, "duration": 90, "photo": ""},
+    "4": {"name": "Детская стрижка", "price": 70, "duration": 45, "photo": ""},
+    "5": {"name": "Окантовка", "price": 20, "duration": 20, "photo": ""},
+    "6": {"name": "Стрижка под насадку", "price": 40, "duration": 30, "photo": ""},
 }
 
 
@@ -92,12 +95,43 @@ def day_key(date):
     return f"bookings:{date}"
 
 
+def schedule_key(date):
+    return f"schedule:{date}"
+
+
 def get_services():
     services = get_json("services", None)
     if not services:
         services = DEFAULT_SERVICES
         set_json("services", services)
+    changed = False
+    for sid, service in list(services.items()):
+        if "duration" not in service:
+            service["duration"] = 60
+            changed = True
+        if "photo" not in service:
+            service["photo"] = ""
+            changed = True
+    if changed:
+        set_json("services", services)
     return services
+
+
+def service_duration(service):
+    try:
+        duration = int(service.get("duration", 60))
+    except Exception:
+        duration = 60
+    return max(15, min(duration, 240))
+
+
+def booking_status_text(status):
+    return {
+        "pending": "⏳ Ожидает подтверждения",
+        "confirmed": "✅ Подтверждена",
+        "active": "✅ Подтверждена",
+        "cancelled": "❌ Отменена",
+    }.get(status, status or "—")
 
 
 def set_services(services):
@@ -110,6 +144,37 @@ def get_day_bookings(date):
 
 def set_day_bookings(date, bookings):
     set_json(day_key(date), bookings)
+
+
+def time_to_minutes(value):
+    h, m = map(int, value.split(":"))
+    return h * 60 + m
+
+
+def get_day_schedule(date):
+    schedule = get_json(schedule_key(date), None)
+    if not schedule:
+        return {"start": f"{DEFAULT_START_HOUR:02d}:00", "end": f"{DEFAULT_END_HOUR:02d}:00"}
+    return schedule
+
+
+def set_day_schedule(date, start=None, end=None):
+    current = get_day_schedule(date)
+    if start:
+        current["start"] = start
+    if end:
+        current["end"] = end
+    set_json(schedule_key(date), current)
+    return current
+
+
+def work_hours_for_date(date):
+    schedule = get_day_schedule(date)
+    start_hour = int(schedule.get("start", "10:00").split(":")[0])
+    end_hour = int(schedule.get("end", "20:00").split(":")[0])
+    if end_hour <= start_hour:
+        return []
+    return [f"{h:02d}:00" for h in range(start_hour, end_hour)]
 
 
 def validate_fio(text):
@@ -150,25 +215,56 @@ def is_date_allowed(date):
     return today <= d <= today + timedelta(days=BOOKING_DAYS_AHEAD)
 
 
-def get_free_slots(date):
-    bookings = get_day_bookings(date)
-    busy = {b.get("time") for b in bookings if b.get("status") == "active"}
-    slots = []
-    for t in WORK_HOURS:
-        if t in busy:
+def booking_interval_minutes(b):
+    start = time_to_minutes(b.get("time", "00:00"))
+    try:
+        duration = int(b.get("duration", 60))
+    except Exception:
+        duration = 60
+    return start, start + max(15, min(duration, 240))
+
+
+def intervals_overlap(start1, end1, start2, end2):
+    return start1 < end2 and end1 > start2
+
+
+def is_slot_free(date, time_slot, duration=60):
+    if not date or not time_slot:
+        return False
+    if time_slot not in work_hours_for_date(date):
+        return False
+    schedule = get_day_schedule(date)
+    slot_start = time_to_minutes(time_slot)
+    slot_end = slot_start + int(duration)
+    if slot_start < time_to_minutes(schedule.get("start", "10:00")) or slot_end > time_to_minutes(schedule.get("end", "20:00")):
+        return False
+    for b in get_day_bookings(date):
+        if b.get("status") in {"cancelled"}:
             continue
+        if b.get("status") not in {"pending", "confirmed", "active"}:
+            continue
+        b_start, b_end = booking_interval_minutes(b)
+        if intervals_overlap(slot_start, slot_end, b_start, b_end):
+            return False
+    return True
+
+
+def get_free_slots(date, duration=60):
+    slots = []
+    for t in work_hours_for_date(date):
         # На сегодня не показываем прошедшее время.
         if date == now_local().strftime("%Y-%m-%d") and booking_datetime(date, t) <= now_local() + timedelta(minutes=15):
             continue
-        slots.append(t)
+        if is_slot_free(date, t, duration):
+            slots.append(t)
     return slots
 
 
 def save_booking(booking):
     date = booking["date"]
-    bookings = get_day_bookings(date)
-    if any(b.get("time") == booking["time"] and b.get("status") == "active" for b in bookings):
+    if not is_slot_free(date, booking["time"], booking.get("duration", 60)):
         return False
+    bookings = get_day_bookings(date)
     bookings.append(booking)
     set_day_bookings(date, bookings)
     return True
@@ -273,7 +369,7 @@ def show_main(chat_id, message_id=None):
 def services_keyboard(prefix="svc", back="main_home"):
     rows = []
     for sid, s in get_services().items():
-        rows.append([{"text": f"{s.get('name', 'Услуга')} — {s.get('price', 0)} сомони", "callback_data": f"{prefix}:{sid}"}])
+        rows.append([{"text": f"{s.get('name', 'Услуга')} — {s.get('price', 0)} сомони · {service_duration(s)} мин", "callback_data": f"{prefix}:{sid}"}])
     rows += nav_rows(back)
     return kb(rows)
 
@@ -327,11 +423,11 @@ def show_calendar(chat_id, message_id, prefix="book", back="back_services"):
     edit_message(chat_id, message_id, "📅 Выбери дату. ✅ — есть свободное время, × — всё занято.", month_keyboard(prefix, n.year, n.month, back))
 
 
-def show_times(chat_id, message_id, date, prefix="time", back="back_calendar"):
+def show_times(chat_id, message_id, date, prefix="time", back="back_calendar", duration=60):
     if not is_date_allowed(date):
         edit_message(chat_id, message_id, "❌ Эту дату выбрать нельзя.", kb(nav_rows(back)))
         return
-    slots = get_free_slots(date)
+    slots = get_free_slots(date, duration)
     if not slots:
         edit_message(chat_id, message_id, "❌ На эту дату нет свободных окон.", kb(nav_rows(back)))
         return
@@ -345,7 +441,7 @@ def show_times(chat_id, message_id, date, prefix="time", back="back_calendar"):
     if row:
         rows.append(row)
     rows += nav_rows(back)
-    edit_message(chat_id, message_id, f"🕒 Выбери время на {date}:", kb(rows))
+    edit_message(chat_id, message_id, f"🕒 Выбери время на {date}:\nДлительность услуги: {duration} мин", kb(rows))
 
 
 def client_url_button(booking):
@@ -360,14 +456,24 @@ def client_url_button(booking):
 
 def booking_line(b):
     title = "🍽 Перерыв" if b.get("type") == "block" else "💇 Запись"
+    start = b.get("time", "—")
+    duration = b.get("duration", 60)
+    try:
+        end_min = time_to_minutes(start) + int(duration)
+        end_time = f"{end_min // 60:02d}:{end_min % 60:02d}"
+        time_text = f"{start}–{end_time}"
+    except Exception:
+        time_text = start
     return (
         f"{title}\n"
         f"🆔 {b.get('booking_id')}\n"
+        f"📌 Статус: {booking_status_text(b.get('status'))}\n"
         f"👤 {b.get('fio', b.get('client_name', 'Клиент'))}\n"
         f"📞 {b.get('phone', '—')}\n"
         f"💈 {b.get('service_name', '—')} — {b.get('price', 0)} сомони\n"
+        f"⏱ Длительность: {duration} мин\n"
         f"📅 {b.get('date')}\n"
-        f"🕒 {b.get('time')}\n"
+        f"🕒 {time_text}\n"
         f"💳 {b.get('payment', '—')}"
     )
 
@@ -377,12 +483,17 @@ def notify_admin_new_booking(booking):
     btn = client_url_button(booking)
     if btn:
         rows.append([btn])
-    rows.append([{"text": "❌ Отменить запись", "callback_data": f"admin_cancel:{booking['booking_id']}"}])
-    send_message(BARBER_ID, "🔔 Новая запись!\n\n" + booking_line(booking), kb(rows))
+    rows.append([
+        {"text": "✅ Подтвердить", "callback_data": f"admin_confirm:{booking['booking_id']}"},
+        {"text": "❌ Отменить", "callback_data": f"admin_cancel:{booking['booking_id']}"},
+    ])
+    send_message(BARBER_ID, "🔔 Новая заявка на запись!\n\nПодтверди или отмени запись.\n\n" + booking_line(booking), kb(rows))
 
 
-def create_booking(user_id, username, fio, phone, service_id, service_name, price, date, time_slot, payment, btype="booking"):
+def create_booking(user_id, username, fio, phone, service_id, service_name, price, date, time_slot, payment, btype="booking", duration=60, status="pending"):
     booking_id = str(int(time.time())) + str(user_id)[-3:]
+    if btype == "block":
+        status = "active"
     booking = {
         "booking_id": booking_id,
         "user_id": user_id,
@@ -392,11 +503,12 @@ def create_booking(user_id, username, fio, phone, service_id, service_name, pric
         "service_id": service_id,
         "service_name": service_name,
         "price": price,
+        "duration": int(duration),
         "date": date,
         "time": time_slot,
         "payment": payment,
         "type": btype,
-        "status": "active",
+        "status": status,
         "created_at": now_local().isoformat(),
         "reminders": {},
     }
@@ -411,9 +523,9 @@ def show_my_bookings(chat_id, user_id, message_id=None):
     for i in range(BOOKING_DAYS_AHEAD + 1):
         date = (today + timedelta(days=i)).strftime("%Y-%m-%d")
         for b in get_day_bookings(date):
-            if b.get("user_id") == user_id and b.get("status") == "active" and b.get("type") != "block":
+            if b.get("user_id") == user_id and b.get("status") != "cancelled" and b.get("type") != "block":
                 found = True
-                text += f"\n\n📅 {b['date']} {b['time']}\n💈 {b['service_name']} — {b['price']} сомони\n📞 {b['phone']}"
+                text += f"\n\n📅 {b['date']} {b['time']}\n📌 {booking_status_text(b.get('status'))}\n💈 {b['service_name']} — {b['price']} сомони\n⏱ {b.get('duration', 60)} мин\n📞 {b['phone']}"
                 rows.append([{"text": f"❌ Отменить {b['date']} {b['time']}", "callback_data": f"cancel:{b['booking_id']}"}])
     if not found:
         text = "У тебя нет активных записей."
@@ -428,10 +540,13 @@ def admin_menu(chat_id, message_id=None):
     rows = [
         [{"text": "📋 Сегодня", "callback_data": "admin_today"}, {"text": "📅 Неделя", "callback_data": "admin_week"}],
         [{"text": "➕ Записать клиента", "callback_data": "admin_book"}],
+        [{"text": "🕒 График сегодня", "callback_data": "admin_schedule_today"}],
         [{"text": "🍽 Закрыть время / обед", "callback_data": "admin_block"}],
         [{"text": "💈 Услуги и цены", "callback_data": "admin_services"}],
     ]
-    text = "⚙️ Админ-панель\n\nМожно смотреть записи, записывать клиента, закрывать время и менять услуги/цены/фото."
+    today = now_local().strftime("%Y-%m-%d")
+    sch = get_day_schedule(today)
+    text = f"⚙️ Админ-панель\n\nСегодня график: {sch['start']}–{sch['end']}\nМожно смотреть записи, записывать клиента, закрывать время и менять услуги/цены/фото."
     if message_id:
         edit_message(chat_id, message_id, text, kb(rows))
     else:
@@ -439,7 +554,7 @@ def admin_menu(chat_id, message_id=None):
 
 
 def show_admin_day(chat_id, date):
-    active = [b for b in get_day_bookings(date) if b.get("status") == "active"]
+    active = [b for b in get_day_bookings(date) if b.get("status") != "cancelled"]
     if not active:
         send_message(chat_id, f"📅 {date}\nЗаписей нет.")
         return
@@ -448,6 +563,8 @@ def show_admin_day(chat_id, date):
         btn = client_url_button(b)
         if btn and b.get("type") != "block":
             rows.append([btn])
+        if b.get("status") == "pending" and b.get("type") != "block":
+            rows.append([{"text": "✅ Подтвердить", "callback_data": f"admin_confirm:{b['booking_id']}"}])
         rows.append([{"text": "❌ Отменить", "callback_data": f"admin_cancel:{b['booking_id']}"}])
         send_message(chat_id, booking_line(b), kb(rows))
 
@@ -457,7 +574,7 @@ def show_admin_week(chat_id):
     found = False
     for i in range(7):
         date = (now_local().date() + timedelta(days=i)).strftime("%Y-%m-%d")
-        active = [b for b in get_day_bookings(date) if b.get("status") == "active"]
+        active = [b for b in get_day_bookings(date) if b.get("status") != "cancelled"]
         if active:
             found = True
             text += f"\n📌 {date}:\n"
@@ -467,6 +584,25 @@ def show_admin_week(chat_id):
     send_message(chat_id, text if found else "На ближайшие 7 дней записей нет.")
 
 
+def show_admin_schedule_today(chat_id, message_id=None):
+    date = now_local().strftime("%Y-%m-%d")
+    schedule = get_day_schedule(date)
+    rows = []
+    for h in range(12, 23):
+        rows.append([{"text": f"Работаю сегодня до {h:02d}:00", "callback_data": f"admin_set_end:{h:02d}:00"}])
+    rows += nav_rows("admin_back")
+    text = (
+        f"🕒 График на сегодня ({date})\n\n"
+        f"Сейчас: {schedule['start']}–{schedule['end']}\n\n"
+        "Выбери, до скольки сегодня работает барбер. "
+        "Например, если выбрать до 20:00, клиент увидит слоты с 10:00 до 19:00."
+    )
+    if message_id:
+        edit_message(chat_id, message_id, text, kb(rows))
+    else:
+        send_message(chat_id, text, kb(rows))
+
+
 def show_admin_services(chat_id, message_id=None):
     rows = []
     for sid, s in get_services().items():
@@ -474,7 +610,7 @@ def show_admin_services(chat_id, message_id=None):
         rows.append([{"text": f"{icon} {s.get('name')} — {s.get('price')} сомони", "callback_data": f"admin_svc_edit:{sid}"}])
     rows.append([{"text": "➕ Добавить услугу", "callback_data": "admin_svc_add"}])
     rows += nav_rows("admin_back")
-    text = "💈 Услуги и цены\n\nВыбери услугу, чтобы изменить название, цену или фото."
+    text = "💈 Услуги и цены\n\nВыбери услугу, чтобы изменить название, цену, длительность или фото."
     if message_id:
         edit_message(chat_id, message_id, text, kb(rows))
     else:
@@ -489,11 +625,12 @@ def show_admin_service_edit(chat_id, message_id, sid):
     rows = [
         [{"text": "✏️ Название", "callback_data": f"admin_svc_name:{sid}"}],
         [{"text": "💰 Цена", "callback_data": f"admin_svc_price:{sid}"}],
+        [{"text": "⏱ Длительность", "callback_data": f"admin_svc_duration:{sid}"}],
         [{"text": "📸 Фото", "callback_data": f"admin_svc_photo:{sid}"}],
         [{"text": "🗑 Удалить", "callback_data": f"admin_svc_delete:{sid}"}],
         [{"text": "⬅️ Назад", "callback_data": "admin_services"}],
     ]
-    edit_message(chat_id, message_id, f"💈 {s.get('name')}\n💰 {s.get('price')} сомони\n📸 Фото: {'есть' if s.get('photo') else 'нет'}", kb(rows))
+    edit_message(chat_id, message_id, f"💈 {s.get('name')}\n💰 {s.get('price')} сомони\n⏱ Длительность: {service_duration(s)} мин\n📸 Фото: {'есть' if s.get('photo') else 'нет'}", kb(rows))
 
 
 def process_reminders():
@@ -504,7 +641,7 @@ def process_reminders():
         bookings = get_day_bookings(date)
         changed = False
         for b in bookings:
-            if b.get("status") != "active" or b.get("type") == "block":
+            if b.get("status") not in {"confirmed", "active"} or b.get("type") == "block":
                 continue
             dt = booking_datetime(b["date"], b["time"])
             delta = dt - current
@@ -612,6 +749,8 @@ def handle_message(msg):
                 date=state["date"],
                 time_slot=state["time"],
                 payment="Админ-бронь",
+                duration=service_duration(s),
+                status="confirmed",
             )
             del_key(state_key(user_id))
             if not ok:
@@ -644,6 +783,24 @@ def handle_message(msg):
             set_services(services)
         del_key(state_key(user_id))
         send_message(chat_id, "✅ Цена изменена.")
+        show_admin_services(chat_id)
+        return
+
+
+    if is_admin(user_id) and step == "edit_service_duration":
+        if not re.fullmatch(r"\d{1,3}", text):
+            send_message(chat_id, "❌ Длительность должна быть цифрами в минутах. Например: 60")
+            return
+        duration = int(text)
+        if duration < 15 or duration > 240:
+            send_message(chat_id, "❌ Длительность должна быть от 15 до 240 минут.")
+            return
+        services = get_services(); sid = state.get("service_id")
+        if sid in services:
+            services[sid]["duration"] = duration
+            set_services(services)
+        del_key(state_key(user_id))
+        send_message(chat_id, "✅ Длительность услуги изменена.")
         show_admin_services(chat_id)
         return
 
@@ -680,6 +837,20 @@ def handle_message(msg):
             send_message(chat_id, "❌ Цена должна быть только цифрами.")
             return
         state["price"] = int(text)
+        state["step"] = "add_service_duration"
+        set_json(state_key(user_id), state, ex=3600)
+        send_message(chat_id, "⏱ Теперь напиши длительность услуги в минутах. Например: 60")
+        return
+
+    if is_admin(user_id) and step == "add_service_duration":
+        if not re.fullmatch(r"\d{1,3}", text):
+            send_message(chat_id, "❌ Длительность должна быть цифрами. Например: 60")
+            return
+        duration = int(text)
+        if duration < 15 or duration > 240:
+            send_message(chat_id, "❌ Длительность должна быть от 15 до 240 минут.")
+            return
+        state["duration"] = duration
         state["step"] = "add_service_photo"
         set_json(state_key(user_id), state, ex=3600)
         send_message(chat_id, "📸 Отправь фото услуги или напиши: пропустить")
@@ -692,7 +863,7 @@ def handle_message(msg):
             return
         services = get_services()
         sid = str(int(time.time()))
-        services[sid] = {"name": state["name"], "price": state["price"], "photo": photo}
+        services[sid] = {"name": state["name"], "price": state["price"], "duration": state.get("duration", 60), "photo": photo}
         set_services(services)
         del_key(state_key(user_id))
         send_message(chat_id, "✅ Услуга добавлена.")
@@ -746,7 +917,7 @@ def handle_callback(cb):
         elif data == "back_calendar":
             show_calendar(chat_id, message_id, "book", "back_services")
         elif data == "back_time":
-            show_times(chat_id, message_id, state.get("date"), "time", "back_calendar")
+            show_times(chat_id, message_id, state.get("date"), "time", "back_calendar", service_duration(get_services().get(state.get("service_id"), {})))
         return
 
     if data.startswith("svc:"):
@@ -778,23 +949,23 @@ def handle_callback(cb):
             state["date"] = date
             state["step"] = "time"
             set_json(state_key(user_id), state, ex=3600)
-            show_times(chat_id, message_id, date, "time", "back_calendar")
+            show_times(chat_id, message_id, date, "time", "back_calendar", service_duration(get_services().get(state.get("service_id"), {})))
         elif prefix == "adminbook":
             state["date"] = date
             state["step"] = "admin_time"
             set_json(state_key(user_id), state, ex=3600)
-            show_times(chat_id, message_id, date, "admin_time", "admin_back")
+            show_times(chat_id, message_id, date, "admin_time", "admin_back", service_duration(get_services().get(state.get("service_id"), {})))
         elif prefix == "block":
             state["date"] = date
             state["step"] = "block_time"
             set_json(state_key(user_id), state, ex=3600)
-            show_times(chat_id, message_id, date, "block_time", "admin_back")
+            show_times(chat_id, message_id, date, "block_time", "admin_back", 60)
         return
 
     if data.startswith("time:"):
         t = data.split(":", 1)[1]
         date = state.get("date")
-        if t not in get_free_slots(date):
+        if t not in get_free_slots(date, service_duration(get_services().get(state.get("service_id"), {}))):
             edit_message(chat_id, message_id, "❌ Это время уже занято.", kb(nav_rows("back_calendar")))
             return
         state["time"] = t
@@ -810,17 +981,17 @@ def handle_callback(cb):
         if not s:
             edit_message(chat_id, message_id, "❌ Услуга не найдена. Начни заново.", kb(nav_rows("main_home")))
             return
-        if state.get("time") not in get_free_slots(state.get("date")):
+        if state.get("time") not in get_free_slots(state.get("date"), service_duration(s)):
             edit_message(chat_id, message_id, "❌ Это время уже занято.", kb(nav_rows("main_home")))
             return
         payment = "Наличные" if method == "cash" else "Карта / перевод"
-        ok, booking = create_booking(user_id, username, state["fio"], state["phone"], state["service_id"], s["name"], s["price"], state["date"], state["time"], payment)
+        ok, booking = create_booking(user_id, username, state["fio"], state["phone"], state["service_id"], s["name"], s["price"], state["date"], state["time"], payment, duration=service_duration(s), status="pending")
         del_key(state_key(user_id))
         if not ok:
             edit_message(chat_id, message_id, "❌ Это время уже занято.", kb(nav_rows("main_home")))
             return
         rows = [[{"text": "📋 Мои записи", "callback_data": "main_my"}], [{"text": "🏠 Главное меню", "callback_data": "main_home"}]]
-        edit_message(chat_id, message_id, "✅ Запись подтверждена!\n\n" + booking_line(booking), kb(rows))
+        edit_message(chat_id, message_id, "✅ Заявка отправлена администратору!\n\nЗапись будет активна после подтверждения барбером.\n\n" + booking_line(booking), kb(rows))
         notify_admin_new_booking(booking)
         return
 
@@ -838,6 +1009,24 @@ def handle_callback(cb):
         if not is_admin(user_id):
             edit_message(chat_id, message_id, "❌ Только для администратора.")
             return
+
+    if data == "admin_schedule_today":
+        show_admin_schedule_today(chat_id, message_id)
+        return
+    if data.startswith("admin_set_end:"):
+        end_time = data.split(":", 1)[1]
+        date = now_local().strftime("%Y-%m-%d")
+        schedule = set_day_schedule(date, start="10:00", end=end_time)
+        active_after_end = []
+        end_min = time_to_minutes(end_time)
+        for b in get_day_bookings(date):
+            if b.get("status") != "cancelled" and time_to_minutes(b.get("time", "00:00")) >= end_min:
+                active_after_end.append(b)
+        warning = ""
+        if active_after_end:
+            warning = "\n\n⚠️ Уже есть записи после нового времени окончания. Они не удалены, проверь /today."
+        edit_message(chat_id, message_id, f"✅ График на сегодня обновлён: {schedule['start']}–{schedule['end']}.{warning}", kb(nav_rows("admin_back")))
+        return
 
     if data == "admin_back":
         del_key(state_key(user_id))
@@ -861,7 +1050,7 @@ def handle_callback(cb):
     if data.startswith("admin_time:"):
         t = data.split(":", 1)[1]
         date = state.get("date")
-        if t not in get_free_slots(date):
+        if t not in get_free_slots(date, service_duration(get_services().get(state.get("service_id"), {}))):
             edit_message(chat_id, message_id, "❌ Это время занято.")
             return
         state["time"] = t
@@ -876,13 +1065,28 @@ def handle_callback(cb):
     if data.startswith("block_time:"):
         t = data.split(":", 1)[1]
         date = state.get("date")
-        if t not in get_free_slots(date):
+        if t not in get_free_slots(date, 60):
             edit_message(chat_id, message_id, "❌ Это время занято.")
             return
-        ok, booking = create_booking(BARBER_ID, "barber", "Обед / перерыв", "—", "block", "Обед / перерыв", 0, date, t, "—", btype="block")
+        ok, booking = create_booking(BARBER_ID, "barber", "Обед / перерыв", "—", "block", "Обед / перерыв", 0, date, t, "—", btype="block", duration=60, status="active")
         del_key(state_key(user_id))
         edit_message(chat_id, message_id, f"✅ Время закрыто:\n\n📅 {date}\n🕒 {t}" if ok else "❌ Это время уже занято.")
         return
+    if data.startswith("admin_confirm:"):
+        booking_id = data.split(":", 1)[1]
+        date, bookings, idx, b = find_booking(booking_id)
+        if not b or b.get("status") == "cancelled":
+            edit_message(chat_id, message_id, "❌ Запись не найдена или уже отменена.")
+            return
+        bookings[idx]["status"] = "confirmed"
+        bookings[idx]["confirmed_at"] = now_local().isoformat()
+        bookings[idx]["confirmed_by"] = user_id
+        set_day_bookings(date, bookings)
+        edit_message(chat_id, message_id, "✅ Запись подтверждена. Клиент получил уведомление.\n\n" + booking_line(bookings[idx]))
+        if b.get("user_id"):
+            send_message(b["user_id"], "✅ Барбер подтвердил вашу запись!\n\n" + booking_line(bookings[idx]))
+        return
+
     if data.startswith("admin_cancel:"):
         booking_id = data.split(":", 1)[1]
         b = cancel_booking(booking_id, by_user_id=user_id, admin=True)
@@ -910,6 +1114,12 @@ def handle_callback(cb):
         set_json(state_key(user_id), {"step": "edit_service_price", "service_id": sid}, ex=3600)
         edit_message(chat_id, message_id, "💰 Напиши новую цену только цифрами:")
         return
+    if data.startswith("admin_svc_duration:"):
+        sid = data.split(":", 1)[1]
+        set_json(state_key(user_id), {"step": "edit_service_duration", "service_id": sid}, ex=3600)
+        edit_message(chat_id, message_id, "⏱ Напиши длительность услуги в минутах. Например: 60")
+        return
+
     if data.startswith("admin_svc_photo:"):
         sid = data.split(":", 1)[1]
         set_json(state_key(user_id), {"step": "edit_service_photo", "service_id": sid}, ex=3600)
